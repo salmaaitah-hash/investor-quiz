@@ -1,85 +1,759 @@
-import os,json,datetime as dt,random,sys,time,unicodedata
+
+import os
+import json
+import datetime as dt
+import random
+import sys
+import time
+import unicodedata
 from pathlib import Path
+
 import requests
-TZ=dt.timezone(dt.timedelta(hours=3))
-ROOT=Path(__file__).parent
-BANK=ROOT/'questions.json'; STATE=ROOT/'state.json'
-def norm(s): return ''.join(c for c in unicodedata.normalize('NFKC',s) if c.isalnum())
+
+
+TZ = dt.timezone(dt.timedelta(hours=3))
+
+ROOT = Path(__file__).parent
+BANK = ROOT / "questions.json"
+STATE = ROOT / "state.json"
+
+QUESTION_HOURS = (9, 12, 15)
+CLOSE_HOUR = 21
+REVEAL_DELAY = 17
+MIN_VOTING_MINUTES = 65
+
+
+def now_local():
+    return dt.datetime.now(TZ)
+
+
+def parse_time(value):
+    return dt.datetime.fromisoformat(
+        value.replace("Z", "+00:00")
+    )
+
+
+def norm(text):
+    return "".join(
+        c for c in unicodedata.normalize("NFKC", text)
+        if c.isalnum()
+    )
+
+
 def load():
- q=json.loads(BANK.read_text()); s=json.loads(STATE.read_text()); assert len({x['id'] for x in q})==len(q); assert len({norm(x['question']) for x in q})==len(q)
- for x in q: assert len(x['options'])==4 and len(set(x['options']))==4 and 0<=x['correct']<4 and x['explanation']
- return q,s
-def save(s):
- p=STATE.with_suffix('.tmp'); p.write_text(json.dumps(s,ensure_ascii=False,indent=2)); p.replace(STATE)
+    questions = json.loads(
+        BANK.read_text(encoding="utf-8")
+    )
+
+    state = json.loads(
+        STATE.read_text(encoding="utf-8")
+    )
+
+    assert isinstance(state.get("rounds"), dict)
+
+    assert len({
+        x["id"] for x in questions
+    }) == len(questions)
+
+    assert len({
+        norm(x["question"]) for x in questions
+    }) == len(questions)
+
+    for question in questions:
+        assert len(question["options"]) == 4
+        assert len(set(question["options"])) == 4
+        assert 0 <= question["correct"] < 4
+        assert question["explanation"]
+        assert len(question["question"]) <= 300
+
+        for option in question["options"]:
+            assert len(option) <= 55
+
+    return questions, state
+
+
+def save(state):
+    temporary = STATE.with_suffix(".tmp")
+
+    temporary.write_text(
+        json.dumps(
+            state,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    temporary.replace(STATE)
+
+
 class Discord:
- def __init__(self):
-  self.channel=os.environ['DISCORD_CHANNEL_ID']; self.http=requests.Session(); self.http.headers['Authorization']='Bot '+os.environ['DISCORD_BOT_TOKEN']; self.base='/channels/'+self.channel
- def call(self,method,path,**kw):
-  for _ in range(6):
-   r=self.http.request(method,'https://discord.com/api/v10'+path,timeout=30,**kw)
-   if r.status_code==429: time.sleep(float(r.json()['retry_after'])+.2); continue
-   r.raise_for_status(); return r.json() if r.content else None
-  raise RuntimeError('Rate limit')
- def post(self,marker,text,poll=None):
-  me=self.call('GET','/users/@me')['id']
-  for m in self.call('GET',self.base+'/messages',params={'limit':100}):
-   if m['author']['id']==me and m.get('content','').endswith('\n-# '+marker): return m
-  body={'content':text+'\n-# '+marker,'allowed_mentions':{'parse':[]}}
-  if poll: body['poll']=poll
-  return self.call('POST',self.base+'/messages',json=body)
- def message(self,id): return self.call('GET',self.base+'/messages/'+id)
- def expire(self,id): return self.call('POST',self.base+'/polls/'+id+'/expire')
-def publish(q,s,api,now):
- day=now.date().isoformat(); close=now.replace(hour=21,minute=0,second=0,microsecond=0)
- for slot,h in enumerate((9,12,15),1):
-  key=f'{day}-{slot}'; start=now.replace(hour=h,minute=0,second=0,microsecond=0)
-  if not start<=now<start+dt.timedelta(minutes=55): continue
-  if key not in s['rounds']:
-   used={r['question']['id'] for r in s['rounds'].values()}; texts={norm(r['question']['question']) for r in s['rounds'].values()}; available=[x for x in q if x['id'] not in used and norm(x['question']) not in texts]
-   if not available: print('Question bank exhausted'); continue
-   item=random.choice(available); options=item['options'][:]; random.shuffle(options)
-   s['rounds'][key]={'day':day,'question':item,'options':options,'message':None,'revealed':False}; save(s)
-  r=s['rounds'][key]
-  if r['message']: continue
-  item=r['question']; duration=21-h
-  m=api.post('quiz:'+key,f'## 🧠 الديوانية | تحدي المستثمر\n**السؤال {slot} | {item["category"]}**\n\nشارك بإجابتك! تُنشر الإجابات مع الشرح مساءً.\nالديوانية | تعلم واستثمر بوعي',{'question':{'text':item['question']},'answers':[{'poll_media':{'text':o}} for o in r['options']],'duration':duration,'allow_multiselect':False,'layout_type':1})
-  r['message']=m['id']; save(s)
-def settle(s,api,now):
- for day in sorted({r['day'] for r in s['rounds'].values()}):
-  close=dt.datetime.combine(dt.date.fromisoformat(day),dt.time(21),TZ)
-  if now<close: continue
-  rows=[(k,r) for k,r in sorted(s['rounds'].items()) if r['day']==day and r['message']]
-  if not rows or all(r['revealed'] for _,r in rows): continue
-  ready=True
-  for k,r in rows:
-   m=api.message(r['message']); p=m['poll']
-   if not p.get('results',{}).get('is_finalized'):
-    if dt.datetime.fromisoformat(p['expiry'].replace('Z','+00:00'))>now: api.expire(r['message'])
-    ready=False
-  if not ready or now<close+dt.timedelta(minutes=17): continue
-  text='## 🧠 الديوانية | إجابات تحدي المستثمر\n'+day+'\n'
-  for k,r in rows:
-   x=r['question']; text+=f'\n**{x["question"]}**\n✅ {x["options"][x["correct"]]}\n💡 {x["explanation"]}\n'
-  text+='\nنلتقي مع أسئلة جديدة! 💚'
-  if len(text)>1850: raise RuntimeError('Answer message too long')
-  api.post('quiz-results:'+day,text)
-  for _,r in rows: r['revealed']=True
-  save(s)
+    def __init__(self):
+        self.channel = os.environ["DISCORD_CHANNEL_ID"]
+
+        self.http = requests.Session()
+
+        self.http.headers["Authorization"] = (
+            "Bot " + os.environ["DISCORD_BOT_TOKEN"]
+        )
+
+        self.base = "/channels/" + self.channel
+        self._user_id = None
+
+    def call(self, method, path, **kwargs):
+        for _ in range(6):
+            response = self.http.request(
+                method,
+                "https://discord.com/api/v10" + path,
+                timeout=30,
+                **kwargs,
+            )
+
+            if response.status_code == 429:
+                time.sleep(
+                    float(
+                        response.json().get("retry_after", 2)
+                    ) + 0.5
+                )
+                continue
+
+            if not response.ok:
+                print(
+                    "Discord API error:",
+                    response.status_code,
+                    response.text,
+                )
+
+                response.raise_for_status()
+
+            return (
+                response.json()
+                if response.content
+                else None
+            )
+
+        raise RuntimeError("Discord rate limit exceeded")
+
+    def user_id(self):
+        if self._user_id is None:
+            self._user_id = self.call(
+                "GET",
+                "/users/@me",
+            )["id"]
+
+        return self._user_id
+
+    def messages(self):
+        return self.call(
+            "GET",
+            self.base + "/messages",
+            params={"limit": 100},
+        )
+
+    def find_marker(self, marker):
+        suffix = "\n-# " + marker
+        me = self.user_id()
+
+        for message in self.messages():
+            if (
+                message["author"]["id"] == me
+                and message.get("content", "").endswith(suffix)
+            ):
+                return message
+
+        return None
+
+    def post(self, marker, text, poll=None):
+        existing = self.find_marker(marker)
+
+        if existing:
+            print("Existing message recovered:", marker)
+            return existing
+
+        body = {
+            "content": text + "\n-# " + marker,
+            "allowed_mentions": {
+                "parse": [],
+            },
+        }
+
+        if poll is not None:
+            body["poll"] = poll
+
+        if len(body["content"]) > 2000:
+            raise ValueError("Discord message too long")
+
+        return self.call(
+            "POST",
+            self.base + "/messages",
+            json=body,
+        )
+
+    def message(self, message_id):
+        return self.call(
+            "GET",
+            self.base + "/messages/" + message_id,
+        )
+
+    def expire(self, message_id):
+        return self.call(
+            "POST",
+            self.base + "/polls/" + message_id + "/expire",
+        )
+
+
+def closing_time(day):
+    if isinstance(day, str):
+        day = dt.date.fromisoformat(day)
+
+    return dt.datetime.combine(
+        day,
+        dt.time(CLOSE_HOUR),
+        TZ,
+    )
+
+
+def voting_duration(now):
+    close = closing_time(now.date())
+
+    remaining = (
+        close - now
+    ).total_seconds() / 60
+
+    if remaining < MIN_VOTING_MINUTES:
+        return 0
+
+    # Discord polls use whole-hour durations.
+    # Reserve five minutes before 9 PM.
+    hours = int((remaining - 5) // 60)
+
+    return max(0, min(12, hours))
+
+
+def poll_payload(question, options, duration):
+    return {
+        "question": {
+            "text": question,
+        },
+        "answers": [
+            {
+                "poll_media": {
+                    "text": option,
+                },
+            }
+            for option in options
+        ],
+        "duration": duration,
+        "allow_multiselect": False,
+        "layout_type": 1,
+    }
+
+
+def available_questions(questions, state):
+    used_ids = {
+        record["question"]["id"]
+        for record in state["rounds"].values()
+    }
+
+    used_texts = {
+        norm(record["question"]["question"])
+        for record in state["rounds"].values()
+    }
+
+    return [
+        question
+        for question in questions
+        if question["id"] not in used_ids
+        and norm(question["question"]) not in used_texts
+    ]
+
+
+def question_message(slot, item, duration):
+    return (
+        "## 🧠 الديوانية | تحدي المستثمر\n"
+        f"**السؤال {slot} | {item['category']}**\n\n"
+        "اختبر معلوماتك الاستثمارية وشارك بإجابتك!\n\n"
+        f"⏳ مدة التصويت: {duration} ساعة\n"
+        "💡 تُنشر الإجابات الصحيحة مع الشرح مساءً.\n\n"
+        "الديوانية | تعلم واستثمر بوعي 💚"
+    )
+
+
+def publish(questions, state, api, now):
+    day = now.date().isoformat()
+
+    print("Current local time:", now.isoformat())
+
+    for slot, hour in enumerate(QUESTION_HOURS, 1):
+        key = f"{day}-{slot}"
+
+        scheduled = now.replace(
+            hour=hour,
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+
+        if now < scheduled:
+            print("Question", slot, "not due yet")
+            continue
+
+        record = state["rounds"].get(key)
+
+        if record and record.get("message"):
+            print("Question already published:", key)
+            continue
+
+        marker = "quiz:" + key
+
+        # Recover a previously posted poll if its
+        # message ID was not saved successfully.
+        if record:
+            existing = api.find_marker(marker)
+
+            if existing:
+                record["message"] = existing["id"]
+                save(state)
+
+                print("Recovered existing poll:", key)
+                continue
+
+        duration = voting_duration(now_local())
+
+        if duration < 1:
+            print(
+                "Too late to publish safely:",
+                key,
+            )
+            continue
+
+        if record is None:
+            available = available_questions(
+                questions,
+                state,
+            )
+
+            if not available:
+                raise RuntimeError(
+                    "Question bank exhausted. "
+                    "Add new unique questions."
+                )
+
+            item = random.choice(available)
+
+            options = item["options"][:]
+            random.shuffle(options)
+
+            record = {
+                "day": day,
+                "question": item,
+                "options": options,
+                "message": None,
+                "revealed": False,
+            }
+
+            state["rounds"][key] = record
+
+            # Save the selected question before sending.
+            save(state)
+
+        item = record["question"]
+
+        duration = voting_duration(now_local())
+
+        if duration < 1:
+            print("Publishing window expired:", key)
+            continue
+
+        message = api.post(
+            marker,
+            question_message(slot, item, duration),
+            poll_payload(
+                item["question"],
+                record["options"],
+                duration,
+            ),
+        )
+
+        record["message"] = message["id"]
+
+        record["poll_expiry"] = message["poll"]["expiry"]
+
+        record["published_at"] = now_local().isoformat()
+
+        save(state)
+
+        expiry = parse_time(message["poll"]["expiry"])
+
+        # Extra protection against unexpected API delays.
+        if expiry > closing_time(day):
+            api.expire(message["id"])
+
+            print(
+                "Poll closed for exceeding safe deadline:",
+                key,
+            )
+
+        print(
+            "Published question:",
+            key,
+            "Duration:",
+            duration,
+            "Message:",
+            message["id"],
+        )
+
+
+def close_polls(rows, api, now):
+    ready = True
+
+    for key, record in rows:
+        message = api.message(record["message"])
+        poll = message["poll"]
+
+        if poll.get("results", {}).get("is_finalized"):
+            continue
+
+        expiry = parse_time(poll["expiry"])
+
+        if expiry > now:
+            api.expire(record["message"])
+
+            print("Poll expiration requested:", key)
+
+        ready = False
+
+    return ready
+
+
+def answer_block(key, record):
+    question = record["question"]
+
+    slot = key.rsplit("-", 1)[-1]
+
+    correct = question["options"][
+        question["correct"]
+    ]
+
+    return (
+        f"**السؤال {slot}: {question['question']}**\n"
+        f"✅ الإجابة الصحيحة: {correct}\n"
+        f"💡 {question['explanation']}\n"
+    )
+
+
+def answer_messages(day, rows):
+    header = (
+        "## 🧠 الديوانية | إجابات تحدي المستثمر\n"
+        f"📅 {day}\n\n"
+    )
+
+    footer = (
+        "\nنلتقي مع أسئلة جديدة! 💚"
+    )
+
+    messages = []
+    current = header
+
+    for key, record in rows:
+        block = answer_block(key, record) + "\n"
+
+        if len(header + block + footer) > 1850:
+            raise RuntimeError(
+                "Individual explanation too long: " + key
+            )
+
+        if len(current + block + footer) > 1850:
+            messages.append(current.rstrip())
+            current = header
+
+        current += block
+
+    messages.append(current.rstrip() + footer)
+
+    return messages
+
+
+def settle(state, api, now):
+    days = sorted({
+        record["day"]
+        for record in state["rounds"].values()
+    })
+
+    for day in days:
+        close = closing_time(day)
+
+        if now < close:
+            continue
+
+        rows = [
+            (key, record)
+            for key, record in sorted(
+                state["rounds"].items()
+            )
+            if record["day"] == day
+            and record.get("message")
+        ]
+
+        if not rows:
+            continue
+
+        if all(
+            record.get("revealed", False)
+            for _, record in rows
+        ):
+            continue
+
+        ready = close_polls(
+            rows,
+            api,
+            now,
+        )
+
+        reveal_time = close + dt.timedelta(
+            minutes=REVEAL_DELAY
+        )
+
+        if now < reveal_time:
+            print("Waiting for answer publication:", day)
+            continue
+
+        if not ready:
+            for _ in range(12):
+                time.sleep(5)
+
+                ready = all(
+                    api.message(record["message"])
+                    ["poll"]
+                    .get("results", {})
+                    .get("is_finalized", False)
+                    for _, record in rows
+                )
+
+                if ready:
+                    break
+
+        if not ready:
+            print(
+                "Polls not finalized. Will retry:",
+                day,
+            )
+            continue
+
+        messages = answer_messages(day, rows)
+
+        for index, text in enumerate(messages, 1):
+            marker = (
+                "quiz-results:" + day
+                if index == 1
+                else f"quiz-results:{day}:{index}"
+            )
+
+            api.post(marker, text)
+
+        for _, record in rows:
+            record["revealed"] = True
+
+        save(state)
+
+        print("Daily answers published:", day)
+
+
+def dry_run(questions, state):
+    now = now_local()
+
+    print("Local time:", now.isoformat())
+    print("Question bank:", len(questions))
+
+    print(
+        "Unused questions:",
+        len(available_questions(questions, state)),
+    )
+
+    print(
+        "Available voting duration:",
+        voting_duration(now),
+        "hours",
+    )
+
+    for slot, hour in enumerate(QUESTION_HOURS, 1):
+        key = f"{now.date().isoformat()}-{slot}"
+
+        record = state["rounds"].get(key, {})
+
+        if record.get("message"):
+            status = "Already published"
+        elif now.hour < hour:
+            status = "Not due yet"
+        elif voting_duration(now) < 1:
+            status = "Too late"
+        else:
+            status = "Ready to publish"
+
+        print("Question", slot, status)
+
+    print("Dry run complete. No Discord messages sent.")
+
+
+def local_tests():
+    day = dt.date(2026, 12, 9)
+
+    def at(hour, minute):
+        return dt.datetime.combine(
+            day,
+            dt.time(hour, minute),
+            TZ,
+        )
+
+    assert voting_duration(at(9, 7)) == 11
+    assert voting_duration(at(12, 7)) == 8
+    assert voting_duration(at(15, 7)) == 5
+    assert voting_duration(at(16, 30)) == 4
+    assert voting_duration(at(19, 55)) == 1
+    assert voting_duration(at(19, 56)) == 0
+    assert voting_duration(at(21, 0)) == 0
+
+    assert norm("اختبار؟") == norm("اختبار")
+
+    print("All local tests passed.")
+
+
+def test_poll(api):
+    now = now_local()
+
+    api.post(
+        "quiz-test:" + now.isoformat(),
+        (
+            "🧪 **اختبار تقني | تحدي المستثمر**\n"
+            "هذا السؤال لا يدخل ضمن أسئلة اليوم."
+        ),
+        poll_payload(
+            "كم يساوي 2 + 2؟",
+            ["3", "4", "5", "6"],
+            1,
+        ),
+    )
+
+    print("Test poll published.")
+
+
+def test_results(api):
+    me = api.user_id()
+
+    message = next(
+        (
+            item
+            for item in api.messages()
+            if item["author"]["id"] == me
+            and "\n-# quiz-test:"
+            in item.get("content", "")
+            and item.get("poll")
+        ),
+        None,
+    )
+
+    if message is None:
+        raise RuntimeError(
+            "No test poll found. Run test-poll first."
+        )
+
+    poll = message["poll"]
+
+    if not poll.get("results", {}).get("is_finalized"):
+        if parse_time(poll["expiry"]) > now_local():
+            api.expire(message["id"])
+
+        for _ in range(12):
+            current = api.message(message["id"])
+
+            if current["poll"].get(
+                "results", {}
+            ).get("is_finalized"):
+                break
+
+            time.sleep(5)
+
+        else:
+            raise RuntimeError(
+                "Poll not finalized. Retry test-results."
+            )
+
+    api.post(
+        "quiz-test-result:" + message["id"],
+        (
+            "🧪 **نتائج الاختبار**\n"
+            "✅ الإجابة الصحيحة: 4\n"
+            "💡 لأن جمع 2 و2 يساوي 4."
+        ),
+    )
+
+    print("Test results published.")
+
+
 def main():
- q,s=load(); print('Validated question count:',len(q)); mode=sys.argv[1] if len(sys.argv)>1 else 'live'
- if mode=='test': return
- api=Discord(); now=dt.datetime.now(TZ)
- if mode=='test-poll':
-  api.post('quiz-test:'+now.isoformat(),'🧪 اختبار تقني لا يدخل ضمن أسئلة اليوم.',{'question':{'text':'كم يساوي 2 + 2؟'},'answers':[{'poll_media':{'text':x}} for x in ['3','4','5','6']],'duration':1,'allow_multiselect':False,'layout_type':1}); return
- if mode=='test-results':
-  me=api.call('GET','/users/@me')['id']; messages=api.call('GET',api.base+'/messages',params={'limit':100}); m=next(x for x in messages if x['author']['id']==me and '\n-# quiz-test:' in x.get('content',''))
-  if not m['poll'].get('results',{}).get('is_finalized'):
-   if dt.datetime.fromisoformat(m['poll']['expiry'].replace('Z','+00:00'))>now: api.expire(m['id'])
-   for _ in range(12):
-    if api.message(m['id'])['poll'].get('results',{}).get('is_finalized'): break
-    time.sleep(5)
-   else: raise RuntimeError('Poll not finalized; retry')
-  api.post('quiz-test-result:'+m['id'],'🧪 الإجابة الصحيحة: 4. لأن جمع 2 و2 يساوي 4.'); return
- if mode!='live': raise ValueError(mode)
- publish(q,s,api,now); settle(s,api,now)
-if __name__=='__main__': main()
+    questions, state = load()
+
+    print("Validated question count:", len(questions))
+
+    mode = (
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else "live"
+    )
+
+    print("Execution mode:", mode)
+
+    if mode == "test":
+        local_tests()
+        return
+
+    if mode == "dry-run":
+        dry_run(questions, state)
+        return
+
+    api = Discord()
+
+    if mode == "test-poll":
+        test_poll(api)
+        return
+
+    if mode == "test-results":
+        test_results(api)
+        return
+
+    if mode != "live":
+        raise ValueError("Unknown execution mode: " + mode)
+
+    errors = []
+
+    try:
+        publish(
+            questions,
+            state,
+            api,
+            now_local(),
+        )
+
+    except Exception as error:
+        print("Publishing error:", error)
+        errors.append(str(error))
+
+    try:
+        settle(
+            state,
+            api,
+            now_local(),
+        )
+
+    except Exception as error:
+        print("Settlement error:", error)
+        errors.append(str(error))
+
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+    print("Live execution completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
