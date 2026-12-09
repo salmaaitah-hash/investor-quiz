@@ -1,42 +1,81 @@
+
 name: Investor Quiz
+
 on:
   schedule:
-    - cron: '0,15,30 6,9,12 * * *'
-    - cron: '0,17,32,47 18 * * *'
+    # Main questions: 9 AM, 12 PM, 3 PM
+    # Jordan and Saudi Arabia time
+    - cron: '0 6,9,12 * * *'
+
+    # Backup attempts throughout the day
+    - cron: '17,47 6,7,8,9,10,11,12,13,14,15,16 * * *'
+
+    # Close remaining polls at 9 PM
+    - cron: '0 18 * * *'
+
+    # Publish answers and retry if delayed
+    - cron: '17,37,57 18 * * *'
     - cron: '17 19,20 * * *'
+
   workflow_dispatch:
     inputs:
       mode:
+        description: Select execution mode
+        required: true
+        default: dry-run
         type: choice
-        default: test
-        options: [test, test-poll, test-results, live]
+        options:
+          - dry-run
+          - test
+          - test-poll
+          - test-results
+          - live
+
 permissions:
   contents: write
+
 concurrency:
   group: investor-quiz
   cancel-in-progress: false
+
 jobs:
   quiz:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: python bot.py test
-      - run: python bot.py "$MODE"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate questions and run tests
+        run: python bot.py test
+
+      - name: Run Investor Quiz
         env:
-          MODE: ${{ inputs.mode || 'live' }}
+          MODE: ${{ github.event.inputs.mode || 'live' }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
-      - name: Save history
-        if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || inputs.mode == 'live') }}
+        run: |
+          echo "Execution mode: $MODE"
+          python bot.py "$MODE"
+
+      - name: Save question history
+        if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || github.event.inputs.mode == 'live') }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
           git add state.json
+
           if ! git diff --cached --quiet; then
             git commit -m 'Save quiz history'
             git push
