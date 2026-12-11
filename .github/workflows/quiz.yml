@@ -13,7 +13,7 @@ on:
     # Close remaining polls at 9 PM
     - cron: '0 18 * * *'
 
-    # Publish answers and retry if delayed
+    # Retry poll closing if delayed
     - cron: '17,37,57 18 * * *'
     - cron: '17 19,20 * * *'
 
