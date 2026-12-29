@@ -1,21 +1,15 @@
-
 name: Investor Quiz
 
 on:
   schedule:
-    # Main questions: 9 AM, 12 PM, 3 PM
-    # Jordan and Saudi Arabia time
-    - cron: '0 6,9,12 * * *'
+    # Close polls and publish results at 12:30 AM Saudi time.
+    - cron: '30,40,50 21 * * *'
 
-    # Backup attempts throughout the day
-    - cron: '17,47 6,7,8,9,10,11,12,13,14,15,16 * * *'
+    # Publish daily questions at 1:00 AM Saudi time.
+    - cron: '0,10,20,30,40,50 22 * * *'
 
-    # Close remaining polls at 9 PM
-    - cron: '0 18 * * *'
-
-    # Retry poll closing if delayed
-    - cron: '17,37,57 18 * * *'
-    - cron: '17 19,20 * * *'
+    # Recovery attempts throughout the day.
+    - cron: '17 0-20,23 * * *'
 
   workflow_dispatch:
     inputs:
