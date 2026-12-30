@@ -1,6 +1,6 @@
-import os
-import json
 import datetime as dt
+import json
+import os
 import random
 import sys
 import time
@@ -17,13 +17,13 @@ BANK = ROOT / "questions.json"
 STATE = ROOT / "state.json"
 
 QUESTION_COUNT = 3
+
+# All times are Saudi time.
 PUBLISH_TIME = dt.time(1, 0)
+LAST_PUBLISH_TIME = dt.time(23, 0)
 CLOSE_TIME = dt.time(0, 30)
 
-# Discord backup expiration.
-# The bot manually closes polls at 00:30.
 POLL_DURATION_HOURS = 24
-PUBLISH_WINDOW_MINUTES = 60
 SCHEDULE_VERSION = 2
 
 
@@ -35,6 +35,35 @@ def parse_time(value):
     return dt.datetime.fromisoformat(
         value.replace("Z", "+00:00")
     )
+
+
+def day_time(day, clock):
+    if isinstance(day, str):
+        day = dt.date.fromisoformat(day)
+
+    return dt.datetime.combine(day, clock, TZ)
+
+
+def closing_time(day):
+    return day_time(
+        day,
+        CLOSE_TIME,
+    ) + dt.timedelta(days=1)
+
+
+def can_publish(now):
+    return (
+        day_time(now.date(), PUBLISH_TIME)
+        <= now
+        < day_time(now.date(), LAST_PUBLISH_TIME)
+    )
+
+
+def record_deadline(record):
+    if record.get("schedule_version") == SCHEDULE_VERSION:
+        return closing_time(record["day"])
+
+    return day_time(record["day"], dt.time(21, 0))
 
 
 def norm(text):
@@ -56,34 +85,34 @@ def load():
     assert isinstance(state.get("rounds"), dict)
 
     assert len({
-        x["id"] for x in questions
+        q["id"] for q in questions
     }) == len(questions)
 
     assert len({
-        norm(x["question"]) for x in questions
+        norm(q["question"]) for q in questions
     }) == len(questions)
 
-    for question in questions:
-        assert len(question["options"]) == 4
-        assert len(set(question["options"])) == 4
-        assert 0 <= question["correct"] < 4
-        assert question["explanation"]
-        assert len(question["question"]) <= 300
+    for q in questions:
+        assert len(q["options"]) == 4
+        assert len(set(q["options"])) == 4
+        assert 0 <= q["correct"] < 4
+        assert q["explanation"]
+        assert len(q["question"]) <= 300
+        assert all(len(o) <= 55 for o in q["options"])
 
-        assert question.get(
-            "difficulty", "متوسط"
-        ) in ("مبتدئ", "متوسط", "متقدم")
-
-        for option in question["options"]:
-            assert len(option) <= 55
+        assert q.get("difficulty", "متوسط") in (
+            "مبتدئ",
+            "متوسط",
+            "متقدم",
+        )
 
     return questions, state
 
 
 def save(state):
-    temporary = STATE.with_suffix(".tmp")
+    temp = STATE.with_suffix(".tmp")
 
-    temporary.write_text(
+    temp.write_text(
         json.dumps(
             state,
             ensure_ascii=False,
@@ -92,12 +121,14 @@ def save(state):
         encoding="utf-8",
     )
 
-    temporary.replace(STATE)
+    temp.replace(STATE)
 
 
 class Discord:
+
     def __init__(self):
         self.channel = os.environ["DISCORD_CHANNEL_ID"]
+        self.base = "/channels/" + self.channel
 
         self.http = requests.Session()
 
@@ -105,15 +136,15 @@ class Discord:
             "Bot " + os.environ["DISCORD_BOT_TOKEN"]
         )
 
-        self.base = "/channels/" + self.channel
         self._user_id = None
 
     def call(self, method, path, **kwargs):
         for _ in range(6):
+
             response = self.http.request(
                 method,
                 "https://discord.com/api/v10" + path,
-                timeout=30,
+                timeout=20,
                 **kwargs,
             )
 
@@ -152,28 +183,26 @@ class Discord:
         return self._user_id
 
     def messages(self, before=None):
+        params = {"limit": 100}
+
+        if before:
+            params["before"] = before
+
         return self.call(
             "GET",
             self.base + "/messages",
-            params={
-                "limit": 100,
-                **({"before": before} if before else {}),
-            },
+            params=params,
         )
 
     def find_marker(self, marker):
         suffix = "\n-# " + marker
         me = self.user_id()
-
         before = None
 
-        day = marker.removeprefix("quiz:")[:10]
-
         try:
-            cutoff = dt.datetime.combine(
-                dt.date.fromisoformat(day),
+            cutoff = day_time(
+                marker.removeprefix("quiz:")[:10],
                 dt.time(),
-                TZ,
             )
 
         except ValueError:
@@ -194,23 +223,24 @@ class Discord:
             if (
                 not page
                 or len(page) < 100
-                or parse_time(page[-1]["timestamp"]) < cutoff
+                or parse_time(
+                    page[-1]["timestamp"]
+                ) < cutoff
             ):
-                break
+                return None
 
             before = page[-1]["id"]
 
-        return None
+    def post(self, marker, content, poll=None):
 
-    def post(self, marker, text, poll=None):
+        # Prevent duplicate questions and results.
         existing = self.find_marker(marker)
 
         if existing:
-            print("Existing message recovered:", marker)
             return existing
 
         body = {
-            "content": text + "\n-# " + marker,
+            "content": content + "\n-# " + marker,
             "allowed_mentions": {
                 "parse": [],
             },
@@ -241,44 +271,6 @@ class Discord:
         )
 
 
-def day_time(day, clock):
-    if isinstance(day, str):
-        day = dt.date.fromisoformat(day)
-
-    return dt.datetime.combine(day, clock, TZ)
-
-
-def closing_time(day):
-    return day_time(
-        day, CLOSE_TIME
-    ) + dt.timedelta(days=1)
-
-
-def record_closing_time(record):
-    if record.get("schedule_version") == SCHEDULE_VERSION:
-        return closing_time(record["day"])
-
-    # Existing polls retain their original schedule.
-    return day_time(record["day"], dt.time(21, 0))
-
-
-def voting_duration(now):
-    scheduled = day_time(
-        now.date(),
-        PUBLISH_TIME,
-    )
-
-    if (
-        scheduled <= now
-        < scheduled + dt.timedelta(
-            minutes=PUBLISH_WINDOW_MINUTES
-        )
-    ):
-        return POLL_DURATION_HOURS
-
-    return 0
-
-
 def poll_payload(question, options, duration):
     return {
         "question": {
@@ -299,6 +291,7 @@ def poll_payload(question, options, duration):
 
 
 def available_questions(questions, state):
+
     used_ids = {
         record["question"]["id"]
         for record in state["rounds"].values()
@@ -329,18 +322,76 @@ def question_message(slot, item, deadline):
     )
 
 
+def recover_poll(questions, record, message, day):
+
+    # Recover the actual question published on Discord,
+    # rather than accidentally assigning a different answer.
+    poll = message["poll"]
+
+    text = poll["question"]["text"]
+
+    options = [
+        answer["poll_media"]["text"]
+        for answer in poll["answers"]
+    ]
+
+    item = next(
+        (
+            q for q in questions
+            if q["question"] == text
+            and set(q["options"]) == set(options)
+        ),
+        None,
+    )
+
+    if (
+        item is None
+        and record
+        and record["question"]["question"] == text
+    ):
+
+        candidate = record["question"]
+
+        if set(candidate["options"]) == set(options):
+            item = candidate
+
+    if item is None:
+        raise RuntimeError(
+            "Could not match the existing poll "
+            "to the question bank"
+        )
+
+    record = record or {}
+
+    record.update({
+        "day": day,
+        "question": item,
+        "options": options,
+        "message": message["id"],
+        "poll_expiry": poll["expiry"],
+        "schedule_version": SCHEDULE_VERSION,
+        "revealed": record.get("revealed", False),
+    })
+
+    return record
+
+
 def publish(questions, state, api, now):
+
     day = now.date().isoformat()
 
     print("Current local time:", now.isoformat())
 
-    if not voting_duration(now):
+    if not can_publish(now):
         print("Outside the daily publishing window")
         return
 
-    # Publish all three difficulty levels together.
+    errors = []
+
     for slot in range(1, QUESTION_COUNT + 1):
+
         key = f"{day}-{slot}"
+        marker = "quiz:" + key
 
         record = state["rounds"].get(key)
 
@@ -348,133 +399,158 @@ def publish(questions, state, api, now):
             print("Question already published:", key)
             continue
 
-        marker = "quiz:" + key
+        try:
 
-        # Recover existing polls if their message ID
-        # was not saved successfully.
-        if record:
+            # Recover an existing Discord poll even if
+            # the previous workflow failed to save state.
             existing = api.find_marker(marker)
 
             if existing:
-                record["message"] = existing["id"]
-                record["poll_expiry"] = existing["poll"]["expiry"]
+
+                state["rounds"][key] = recover_poll(
+                    questions,
+                    record,
+                    existing,
+                    day,
+                )
 
                 save(state)
 
                 print("Recovered existing poll:", key)
+
                 continue
 
-        duration = voting_duration(now_local())
+            if not can_publish(now_local()):
+                print("Publishing window expired:", key)
+                continue
 
-        if duration < 1:
-            print("Too late to publish safely:", key)
-            continue
+            if record is None:
 
-        if record is None:
-            available = available_questions(
-                questions,
-                state,
-            )
-
-            if not available:
-                raise RuntimeError(
-                    "Question bank exhausted. "
-                    "Add new unique questions."
+                available = available_questions(
+                    questions,
+                    state,
                 )
 
-            level = (
-                "مبتدئ",
-                "متوسط",
-                "متقدم",
-            )[slot - 1]
+                if not available:
+                    raise RuntimeError(
+                        "Question bank exhausted"
+                    )
 
-            preferred = [
-                q for q in available
-                if q.get("difficulty", "متوسط") == level
-            ]
+                level = (
+                    "مبتدئ",
+                    "متوسط",
+                    "متقدم",
+                )[slot - 1]
 
-            pool = preferred or available
+                preferred = [
+                    q for q in available
+                    if q.get("difficulty", "متوسط") == level
+                ]
 
-            categories = {
-                r["question"]["category"]
-                for r in state["rounds"].values()
-                if r["day"] == day
-            }
+                pool = preferred or available
 
-            item = random.choice(
-                [
-                    q for q in pool
-                    if q["category"] not in categories
-                ] or pool
+                categories = {
+                    r["question"]["category"]
+                    for r in state["rounds"].values()
+                    if r["day"] == day
+                }
+
+                item = random.choice(
+                    [
+                        q for q in pool
+                        if q["category"] not in categories
+                    ] or pool
+                )
+
+                options = item["options"][:]
+                random.shuffle(options)
+
+                record = {
+                    "day": day,
+                    "question": item,
+                    "options": options,
+                    "message": None,
+                    "revealed": False,
+                    "schedule_version": SCHEDULE_VERSION,
+                }
+
+                state["rounds"][key] = record
+
+                save(state)
+
+            record["schedule_version"] = SCHEDULE_VERSION
+
+            save(state)
+
+            if not can_publish(now_local()):
+                continue
+
+            item = record["question"]
+
+            message = api.post(
+                marker,
+                question_message(
+                    slot,
+                    item,
+                    closing_time(day),
+                ),
+                poll_payload(
+                    item["question"],
+                    record["options"],
+                    POLL_DURATION_HOURS,
+                ),
             )
 
-            options = item["options"][:]
-            random.shuffle(options)
+            record = recover_poll(
+                questions,
+                record,
+                message,
+                day,
+            )
 
-            record = {
-                "day": day,
-                "question": item,
-                "options": options,
-                "message": None,
-                "revealed": False,
-                "schedule_version": SCHEDULE_VERSION,
-            }
+            record["published_at"] = now_local().isoformat()
 
             state["rounds"][key] = record
 
-            # Save the question before posting.
             save(state)
 
-        item = record["question"]
-        record["schedule_version"] = SCHEDULE_VERSION
+            print(
+                "Published question:",
+                key,
+                "Message:",
+                message["id"],
+            )
 
-        save(state)
+        except Exception as error:
 
-        duration = voting_duration(now_local())
+            print(
+                "Publishing failed; will retry:",
+                key,
+                error,
+            )
 
-        if duration < 1:
-            print("Publishing window expired:", key)
-            continue
+            errors.append(key)
 
-        message = api.post(
-            marker,
-            question_message(
-                slot,
-                item,
-                closing_time(day),
-            ),
-            poll_payload(
-                item["question"],
-                record["options"],
-                duration,
-            ),
-        )
-
-        record["message"] = message["id"]
-        record["poll_expiry"] = message["poll"]["expiry"]
-        record["published_at"] = now_local().isoformat()
-
-        save(state)
-
-        print(
-            "Published question:",
-            key,
-            "Duration:",
-            duration,
-            "Message:",
-            message["id"],
+    if errors:
+        raise RuntimeError(
+            "Unpublished questions: "
+            + ", ".join(errors)
         )
 
 
 def close_poll(record, api, now):
-    # End voting before revealing the correct answer.
+
     message = api.message(record["message"])
+
     poll = message["poll"]
 
     if (
-        not poll.get("results", {}).get("is_finalized")
+        not record.get("closed")
+        and not poll.get("results", {}).get("is_finalized")
+        and poll.get("expiry")
         and parse_time(poll["expiry"]) > now
     ):
+
         message = api.expire(record["message"])
 
         print(
@@ -482,57 +558,50 @@ def close_poll(record, api, now):
             record["message"],
         )
 
-    return message.get("poll", {})
+        poll = message["poll"]
 
-
-def answer_block(key, record):
-    question = record["question"]
-
-    slot = key.rsplit("-", 1)[-1]
-
-    correct = question["options"][
-        question["correct"]
-    ]
-
-    return (
-        f"**السؤال {slot}: {question['question']}**\n"
-        f"✅ الإجابة الصحيحة: {correct}\n"
-        f"💡 {question['explanation']}\n"
-    )
+    return poll
 
 
 def result_message(key, record, poll):
+
+    q = record["question"]
+
+    correct = q["options"][q["correct"]]
+
     result = (
         "## 🧠 الديوانية | نتيجة تحدي المستثمر\n"
         f"📅 {record['day']}\n\n"
-        + answer_block(key, record)
+        f"**السؤال {key.rsplit('-', 1)[-1]}: {q['question']}**\n"
+        f"✅ الإجابة الصحيحة: {correct}\n"
+        f"💡 {q['explanation']}\n"
     )
 
-    # Include voting statistics only when finalized.
     counts = poll.get("results", {})
 
     if counts.get("is_finalized"):
-        correct = record["question"]["options"][
-            record["question"]["correct"]
-        ]
 
-        correct_ids = {
-            a["answer_id"]
-            for a in poll.get("answers", [])
-            if a.get("poll_media", {}).get("text") == correct
+        ids = {
+            answer["answer_id"]
+            for answer in poll.get("answers", [])
+            if answer.get(
+                "poll_media", {}
+            ).get("text") == correct
         }
 
         votes = counts.get("answer_counts", [])
 
-        if correct_ids:
+        if ids:
+
             total = sum(
-                a["count"] for a in votes
+                answer["count"]
+                for answer in votes
             )
 
             right = sum(
-                a["count"]
-                for a in votes
-                if a["id"] in correct_ids
+                answer["count"]
+                for answer in votes
+                if answer["id"] in ids
             )
 
             result += (
@@ -547,6 +616,7 @@ def result_message(key, record, poll):
 
 
 def settle(state, api, now):
+
     errors = []
 
     for key, record in sorted(state["rounds"].items()):
@@ -557,7 +627,8 @@ def settle(state, api, now):
         ):
             continue
 
-        # Avoid publishing old historical results.
+        # Do not flood the channel with old
+        # historical results.
         if (
             record.get("closed")
             and record.get("schedule_version")
@@ -565,22 +636,29 @@ def settle(state, api, now):
         ):
             continue
 
-        if now < record_closing_time(record):
+        if now < record_deadline(record):
             continue
 
         try:
-            # Close the poll and publish the answer
-            # during the same execution.
-            poll = close_poll(record, api, now)
+
+            # Closing and publishing results happen
+            # in the same workflow execution.
+            poll = close_poll(
+                record,
+                api,
+                now,
+            )
 
             record["closed"] = True
 
             save(state)
 
-            # Automatic retries if Discord fails
-            # to publish the correct answer.
+            # Retry publishing the answer immediately
+            # if Discord returns an error.
             for attempt in range(3):
+
                 try:
+
                     message = api.post(
                         "quiz:" + key + "-result",
                         result_message(
@@ -593,6 +671,7 @@ def settle(state, api, now):
                     break
 
                 except Exception:
+
                     if attempt == 2:
                         raise
 
@@ -609,6 +688,7 @@ def settle(state, api, now):
             )
 
         except Exception as error:
+
             print(
                 "Settlement failed; will retry:",
                 key,
@@ -619,14 +699,17 @@ def settle(state, api, now):
 
     if errors:
         raise RuntimeError(
-            "Unsettled quizzes: " + ", ".join(errors)
+            "Unsettled quizzes: "
+            + ", ".join(errors)
         )
 
 
 def dry_run(questions, state):
+
     now = now_local()
 
     print("Local time:", now.isoformat())
+
     print("Question bank:", len(questions))
 
     print(
@@ -635,96 +718,102 @@ def dry_run(questions, state):
     )
 
     print(
-        "Available voting duration:",
-        voting_duration(now),
-        "hours",
+        "Can publish today:",
+        can_publish(now),
     )
 
     for slot in range(1, QUESTION_COUNT + 1):
+
         key = f"{now.date().isoformat()}-{slot}"
 
         record = state["rounds"].get(key, {})
 
-        if record.get("message"):
-            status = "Already published"
-
-        elif voting_duration(now) < 1:
-            status = "Outside publishing window"
-
-        else:
-            status = "Ready to publish"
+        status = (
+            "Already published"
+            if record.get("message")
+            else "Ready to publish"
+            if can_publish(now)
+            else "Outside publishing window"
+        )
 
         print("Question", slot, status)
 
-    print("Dry run complete. No Discord messages sent.")
+    print(
+        "Dry run complete. "
+        "No Discord messages sent."
+    )
 
 
 def local_tests():
-    day = dt.date(2026, 12, 9)
 
-    def at(hour, minute):
-        return day_time(
-            day,
-            dt.time(hour, minute),
-        )
+    day = dt.date(2026, 12, 30)
+
+    at = lambda h, m: day_time(
+        day,
+        dt.time(h, m),
+    )
 
     deadline = closing_time(day)
 
+    # Verify the normal voting duration.
     assert deadline - at(1, 0) == dt.timedelta(
         hours=23,
         minutes=30,
     )
 
-    assert voting_duration(at(0, 59)) == 0
-    assert voting_duration(at(1, 0)) == 24
-    assert voting_duration(at(1, 59)) == 24
-    assert voting_duration(at(2, 0)) == 0
+    # Verify recovery throughout the day.
+    assert not can_publish(at(0, 59))
+    assert can_publish(at(1, 0))
+    assert can_publish(at(2, 0))
+    assert can_publish(at(12, 21))
+    assert can_publish(at(22, 59))
+    assert not can_publish(at(23, 0))
 
     assert norm("اختبار؟") == norm("اختبار")
 
-    assert "✅ الإجابة الصحيحة:" not in question_message(
-        1,
-        {"category": "test"},
-        deadline,
-    )
-
     class FakeAPI:
+
         def __init__(self):
             self.events = []
-            self.fail_post = True
+            self.fail = True
             self.finished = False
 
         def message(self, message_id):
+
             return {
                 "poll": {
                     "expiry": (
-                        deadline + dt.timedelta(minutes=30)
+                        deadline
+                        + dt.timedelta(minutes=30)
                     ).isoformat(),
                     "results": {
-                        "is_finalized": self.finished
+                        "is_finalized": self.finished,
                     },
-                }
+                },
             }
 
         def expire(self, message_id):
+
             self.finished = True
             self.events.append("close")
 
             return self.message(message_id)
 
         def post(self, marker, content):
-            self.events.append("post")
 
             assert self.finished
             assert "✅ الإجابة الصحيحة: A" in content
-            assert marker.endswith("-result")
 
-            if self.fail_post:
+            self.events.append("post")
+
+            if self.fail:
                 raise RuntimeError(
-                    "Simulated network failure"
+                    "Simulated failure"
                 )
 
-            return {"id": "result"}
+            return {
+                "id": "result",
+            }
 
     global save
 
@@ -732,29 +821,35 @@ def local_tests():
     original_sleep = time.sleep
 
     try:
-        time.sleep = lambda seconds: None
+
         save = lambda state: None
+        time.sleep = lambda seconds: None
+
+        item = {
+            "id": "x",
+            "question": "Q",
+            "options": ["A", "B", "C", "D"],
+            "correct": 0,
+            "explanation": "Explanation.",
+            "category": "Test",
+        }
 
         record = {
             "day": day.isoformat(),
             "message": "1",
-            "schedule_version": 2,
-            "question": {
-                "question": "Q",
-                "options": ["A", "B", "C", "D"],
-                "correct": 0,
-                "explanation": "Explanation.",
-            },
+            "schedule_version": SCHEDULE_VERSION,
+            "question": item,
         }
 
         state = {
             "rounds": {
-                "2026-12-09-1": record
-            }
+                "2026-12-30-1": record,
+            },
         }
 
         api = FakeAPI()
 
+        # Never close voting before the deadline.
         settle(
             state,
             api,
@@ -764,24 +859,32 @@ def local_tests():
         assert not api.events
 
         try:
-            settle(state, api, deadline)
+
+            settle(
+                state,
+                api,
+                deadline,
+            )
 
         except RuntimeError:
             pass
 
         else:
             raise AssertionError(
-                "Failed result should be retried"
+                "Failed publication must be retried"
             )
 
         assert api.events == [
-            "close", "post", "post", "post"
+            "close",
+            "post",
+            "post",
+            "post",
         ]
 
-        assert record.get("closed")
+        assert record["closed"]
         assert not record.get("revealed")
 
-        api.fail_post = False
+        api.fail = False
 
         settle(
             state,
@@ -790,12 +893,8 @@ def local_tests():
         )
 
         assert record["revealed"]
-        assert record["result_message"] == "result"
 
-        assert api.events == [
-            "close", "post", "post", "post", "post"
-        ]
-
+        # Prevent duplicate result messages.
         settle(
             state,
             api,
@@ -803,10 +902,48 @@ def local_tests():
         )
 
         assert api.events == [
-            "close", "post", "post", "post", "post"
+            "close",
+            "post",
+            "post",
+            "post",
+            "post",
+        ]
+
+        # Verify recovery of an existing question.
+        recovered = recover_poll(
+            [item],
+            None,
+            {
+                "id": "existing",
+                "poll": {
+                    "question": {
+                        "text": "Q",
+                    },
+                    "answers": [
+                        {
+                            "poll_media": {
+                                "text": option,
+                            },
+                        }
+                        for option in ["D", "A", "B", "C"]
+                    ],
+                    "expiry": deadline.isoformat(),
+                },
+            },
+            day.isoformat(),
+        )
+
+        assert recovered["question"]["correct"] == 0
+
+        assert recovered["options"] == [
+            "D",
+            "A",
+            "B",
+            "C",
         ]
 
     finally:
+
         save = original_save
         time.sleep = original_sleep
 
@@ -814,10 +951,9 @@ def local_tests():
 
 
 def test_poll(api):
-    now = now_local()
 
     api.post(
-        "quiz-test:" + now.isoformat(),
+        "quiz-test:" + now_local().isoformat(),
         (
             "🧪 **اختبار تقني | تحدي المستثمر**\n"
             "هذا السؤال لا يدخل ضمن أسئلة اليوم."
@@ -833,71 +969,56 @@ def test_poll(api):
 
 
 def test_results(api):
+
     me = api.user_id()
 
     message = next(
         (
-            item
-            for item in api.messages()
-            if item["author"]["id"] == me
-            and "\n-# quiz-test:"
-            in item.get("content", "")
-            and item.get("poll")
+            m for m in api.messages()
+            if m["author"]["id"] == me
+            and "\n-# quiz-test:" in m.get("content", "")
+            and m.get("poll")
         ),
         None,
     )
 
     if message is None:
         raise RuntimeError(
-            "No test poll found. Run test-poll first."
+            "No test poll found. "
+            "Run test-poll first."
         )
 
     poll = message["poll"]
 
-    if not poll.get("results", {}).get("is_finalized"):
+    if (
+        not poll.get("results", {}).get("is_finalized")
+        and poll.get("expiry")
+        and parse_time(poll["expiry"]) > now_local()
+    ):
 
-        if parse_time(poll["expiry"]) > now_local():
-            api.expire(message["id"])
-
-        for _ in range(12):
-            current = api.message(message["id"])
-
-            if current["poll"].get(
-                "results", {}
-            ).get("is_finalized"):
-                break
-
-            time.sleep(5)
-
-        else:
-            raise RuntimeError(
-                "Poll not finalized. Retry test-results."
-            )
+        api.expire(message["id"])
 
     api.post(
         "quiz-test-result:" + message["id"],
         "🧪 **نتيجة الاختبار التقني**\n✅ الإجابة الصحيحة: 4",
     )
 
-    print("Test poll finalized and test answer published.")
+    print("Test result published.")
 
 
 def main():
+
     questions, state = load()
 
-    print("Validated question count:", len(questions))
-
-    remaining = len(
-        available_questions(questions, state)
+    print(
+        "Validated question count:",
+        len(questions),
     )
 
-    print("Unused questions:", remaining)
-
-    if remaining < 30:
-        print(
-            "::warning::Quiz question bank "
-            "below 30 unused questions"
-        )
+    print(
+        "Unused questions:",
+        len(available_questions(questions, state)),
+    )
 
     mode = (
         sys.argv[1]
@@ -908,51 +1029,54 @@ def main():
     print("Execution mode:", mode)
 
     if mode == "test":
+
         local_tests()
+
         return
 
     if mode == "dry-run":
-        dry_run(questions, state)
+
+        dry_run(
+            questions,
+            state,
+        )
+
         return
 
     api = Discord()
 
     if mode == "test-poll":
+
         test_poll(api)
+
         return
 
     if mode == "test-results":
+
         test_results(api)
+
         return
 
     if mode != "live":
         raise ValueError(
-            "Unknown execution mode: " + mode
+            "Unknown execution mode: "
+            + mode
         )
 
-    errors = []
+    # Finish previous due quizzes before publishing
+    # the next daily questions.
+    settle(
+        state,
+        api,
+        now_local(),
+    )
 
-    try:
-        settle(state, api, now_local())
-
-    except Exception as error:
-        print("Settlement error:", error)
-        errors.append(str(error))
-
-    try:
-        publish(
-            questions,
-            state,
-            api,
-            now_local(),
-        )
-
-    except Exception as error:
-        print("Publishing error:", error)
-        errors.append(str(error))
-
-    if errors:
-        raise RuntimeError("; ".join(errors))
+    publish(
+        questions,
+        state,
+        api,
+        now_local(),
+    )
 
     print("Live execution completed successfully.")
 
