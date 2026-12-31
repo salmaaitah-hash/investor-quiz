@@ -1873,10 +1873,12 @@
         "590 ريال"
       ],
       "message": "1587978395604750478",
-      "revealed": false,
+      "revealed": true,
       "schedule_version": 2,
       "poll_expiry": "2026-12-31T23:39:12.719923+00:00",
-      "published_at": "2026-12-31T02:39:12.899265+03:00"
+      "published_at": "2026-12-31T02:39:12.899265+03:00",
+      "closed": true,
+      "result_message": "1588313929388531934"
     },
     "2026-12-31-2": {
       "day": "2026-12-31",
@@ -1901,10 +1903,12 @@
         "الكسر الكاذب"
       ],
       "message": "1587978400637653003",
-      "revealed": false,
+      "revealed": true,
       "schedule_version": 2,
       "poll_expiry": "2026-12-31T23:39:13.919730+00:00",
-      "published_at": "2026-12-31T02:39:14.089357+03:00"
+      "published_at": "2026-12-31T02:39:14.089357+03:00",
+      "closed": true,
+      "result_message": "1588313933758996501"
     },
     "2026-12-31-3": {
       "day": "2026-12-31",
@@ -1931,10 +1935,12 @@
         "35 %"
       ],
       "message": "1587978406174138489",
-      "revealed": false,
+      "revealed": true,
       "schedule_version": 2,
       "poll_expiry": "2026-12-31T23:39:15.241111+00:00",
-      "published_at": "2026-12-31T02:39:15.372534+03:00"
+      "published_at": "2026-12-31T02:39:15.372534+03:00",
+      "closed": true,
+      "result_message": "1588313938720850066"
     }
   }
 }
